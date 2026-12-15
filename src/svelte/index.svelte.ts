@@ -77,21 +77,6 @@ class LruCache<K, V> {
   }
 }
 
-function buildCacheKey(query: string, options: CreateSearchOptions): string {
-  // Keyed on the query exactly as typed. Collapsing whitespace here would let
-  // one query serve another's cached response, and a custom endpoint is free to
-  // treat the two differently.
-  const parts: Record<string, unknown> = { q: query };
-  if (options.topK !== undefined) parts.topK = options.topK;
-  if (options.scope !== undefined) parts.scope = options.scope;
-  if (options.pathPrefix !== undefined) parts.pathPrefix = options.pathPrefix;
-  if (options.tags !== undefined) parts.tags = options.tags;
-  if (options.filters !== undefined) parts.filters = options.filters;
-  if (options.groupBy !== undefined) parts.groupBy = options.groupBy;
-  if (options.maxSubResults !== undefined) parts.maxSubResults = options.maxSubResults;
-  return JSON.stringify(parts);
-}
-
 /**
  * The original store surface. Unchanged since it was first published — anything
  * that annotates or implements this type keeps compiling.
@@ -119,13 +104,8 @@ export interface SearchStore extends SearchState {
 }
 
 export function createSearch(options: CreateSearchOptions = {}): SearchStore {
-  const endpoint = options.endpoint ?? "/api/search";
-  const debounceMs = options.debounce ?? 250;
-  const cacheEnabled = options.cache !== false;
   const cacheSize = options.cacheSize ?? 50;
   const fetchFn = options.fetchImpl ?? fetch;
-  const minQueryLength = options.minQueryLength ?? 0;
-  const keepPreviousResults = options.keepPreviousResults !== false;
 
   const resultCache = new LruCache<string, SearchResult[]>(cacheSize);
 
@@ -150,6 +130,7 @@ export function createSearch(options: CreateSearchOptions = {}): SearchStore {
   // `AbortController` — `fetchImpl` is a documented extension point and may
   // ignore the signal entirely.
   let requestSeq = 0;
+  let previousEndpoint: string | undefined;
 
   function settle(nextResults: SearchResult[], forQuery: string): void {
     results = nextResults;
@@ -162,6 +143,13 @@ export function createSearch(options: CreateSearchOptions = {}): SearchStore {
   const stopEffects = $effect.root(() => {
     $effect(() => {
       const currentQuery = query;
+      const endpoint = options.endpoint ?? "/api/search";
+      const debounceMs = options.debounce ?? 250;
+      const cacheEnabled = options.cache !== false;
+      const minQueryLength = options.minQueryLength ?? 0;
+      const keepPreviousResults = options.keepPreviousResults !== false;
+      const endpointChanged = previousEndpoint !== undefined && previousEndpoint !== endpoint;
+      previousEndpoint = endpoint;
       // Subscribe to retry() without using the value for anything else.
       void generation;
 
@@ -182,7 +170,18 @@ export function createSearch(options: CreateSearchOptions = {}): SearchStore {
         return;
       }
 
-      const cacheKey = buildCacheKey(currentQuery, options);
+      const request: SearchRequest = { q: currentQuery };
+      if (options.topK !== undefined) request.topK = options.topK;
+      if (options.scope !== undefined) request.scope = options.scope;
+      if (options.pathPrefix !== undefined) request.pathPrefix = options.pathPrefix;
+      if (options.tags !== undefined) request.tags = options.tags;
+      if (options.filters !== undefined) request.filters = options.filters;
+      if (options.groupBy !== undefined) request.groupBy = options.groupBy;
+      if (options.maxSubResults !== undefined) request.maxSubResults = options.maxSubResults;
+      // Snapshot once so this cache key and its debounced request use the
+      // same options. Include the endpoint and preserve the query verbatim.
+      const body = JSON.stringify(request);
+      const cacheKey = JSON.stringify([endpoint, body]);
       const bypassCache = retryFor === currentQuery;
       retryFor = null;
       if (bypassCache) resultCache.delete(cacheKey);
@@ -196,11 +195,14 @@ export function createSearch(options: CreateSearchOptions = {}): SearchStore {
         }
       }
 
-      if (!keepPreviousResults) {
+      // An endpoint change can switch indexes; don't show the old rows while
+      // the new endpoint is still debouncing or loading.
+      if (endpointChanged || !keepPreviousResults) {
         results = [];
         resolvedQuery = "";
       }
 
+      error = null;
       loading = true;
       status = "debouncing";
       const controller = new AbortController();
@@ -208,20 +210,11 @@ export function createSearch(options: CreateSearchOptions = {}): SearchStore {
       const timer = setTimeout(async () => {
         status = "loading";
 
-        const request: SearchRequest = { q: currentQuery };
-        if (options.topK !== undefined) request.topK = options.topK;
-        if (options.scope !== undefined) request.scope = options.scope;
-        if (options.pathPrefix !== undefined) request.pathPrefix = options.pathPrefix;
-        if (options.tags !== undefined) request.tags = options.tags;
-        if (options.filters !== undefined) request.filters = options.filters;
-        if (options.groupBy !== undefined) request.groupBy = options.groupBy;
-        if (options.maxSubResults !== undefined) request.maxSubResults = options.maxSubResults;
-
         try {
           const response = await fetchFn(endpoint, {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify(request),
+            body,
             signal: controller.signal,
           });
 

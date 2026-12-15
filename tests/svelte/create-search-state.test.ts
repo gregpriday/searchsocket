@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { tick } from "svelte";
 import { createSearch } from "../../src/svelte/index.svelte";
 import type { SearchResponse, SearchResult } from "../../src/types";
+import { box } from "./helpers/runes.svelte";
 
 function result(title: string): SearchResult {
   return { url: `/${title.toLowerCase()}`, title, snippet: `About ${title}`, score: 0.9 };
@@ -241,7 +242,87 @@ describe("createSearch — status, resolvedQuery, clear and retry", () => {
     });
   });
 
+  describe("reactive options", () => {
+    it("re-queries when the endpoint changes and keeps cache entries separate", async () => {
+      const endpoint = box("/a");
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+        return new Response(JSON.stringify(response([result(url === "/a" ? "First" : "Second")])));
+      });
+      const search = tracked(createSearch({
+        get endpoint() { return endpoint.value; },
+        fetchImpl
+      }));
+
+      search.query = "deploy";
+      await settle();
+      expect(search.results.map((item) => item.title)).toEqual(["First"]);
+
+      endpoint.value = "/b";
+      await tick();
+      expect(search.status).toBe("debouncing");
+      expect(search.results).toEqual([]);
+      await settle();
+      expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual(["/a", "/b"]);
+      expect(search.results.map((item) => item.title)).toEqual(["Second"]);
+
+      endpoint.value = "/a";
+      await settle();
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(search.results.map((item) => item.title)).toEqual(["First"]);
+    });
+
+    it("uses current query-length, debounce, cache and prior-result options", async () => {
+      const minQueryLength = box(5);
+      const debounce = box(500);
+      const cache = box(true);
+      const keepPreviousResults = box(true);
+      const fetchImpl = okFetch([result("Deploy")]);
+      const search = tracked(createSearch({
+        get minQueryLength() { return minQueryLength.value; },
+        get debounce() { return debounce.value; },
+        get cache() { return cache.value; },
+        get keepPreviousResults() { return keepPreviousResults.value; },
+        fetchImpl
+      }));
+
+      search.query = "run";
+      await settle(600);
+      expect(fetchImpl).not.toHaveBeenCalled();
+
+      minQueryLength.value = 3;
+      debounce.value = 20;
+      await settle(20);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(search.results).toHaveLength(1);
+
+      cache.value = false;
+      keepPreviousResults.value = false;
+      await tick();
+      expect(search.status).toBe("debouncing");
+      expect(search.results).toEqual([]);
+      await settle(20);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe("retry", () => {
+    it.each(["retry", "new query"])("clears an old error as soon as %s starts", async (action) => {
+      const fetchImpl = okFetch([result("Deploy")]).mockRejectedValueOnce(new Error("offline"));
+      const search = tracked(createSearch({ fetchImpl }));
+      search.query = "deploy";
+      await settle();
+      expect(search.error?.message).toBe("offline");
+
+      if (action === "retry") search.retry();
+      else search.query = "guide";
+      await tick();
+      expect(search.status).toBe("debouncing");
+      expect(search.error).toBeNull();
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      await settle();
+      expect(search.status).toBe("success");
+    });
+
     it("re-runs the current query without mutating it", async () => {
       let fail = true;
       const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
