@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { IndexPipeline } from "../src/indexing/pipeline";
+import { pageSummaryChunkKey } from "../src/indexing/chunker";
 import { createDefaultConfig } from "../src/config/defaults";
 import { SearchSocketError } from "../src/errors";
 import { PAGE_CHUNK_COUNT_FIELD, PAGE_CHUNK_KEYS_FIELD, UpstashSearchStore } from "../src/vector/upstash";
@@ -183,6 +184,87 @@ function corpus(filler: number, opts: { manifest: boolean }) {
     chunks
   };
 }
+
+describe("reconstructing page markdown", () => {
+  const url = "/guide/setup";
+  const summaryKey = pageSummaryChunkKey(url);
+
+  function summaryRecord(text: string) {
+    const record = chunkRecord(alpha, { key: summaryKey, url, ordinal: 0, text });
+    // Identity comes from the record ID, not the optional copy in metadata.
+    delete record.metadata.chunkKey;
+    record.metadata.sectionTitle = "";
+    record.metadata.headingPath = "";
+    record.metadata.keywords = ["matrix", "vectors"];
+    return record;
+  }
+
+  it.each(["manifest", "query", "range"] as const)(
+    "omits synthetic summary scaffolding from a real page read via %s",
+    async (path) => {
+      const page = pageRecord(alpha, {
+        url,
+        ...(path === "manifest" ? { chunkKeys: [summaryKey, "body"] } : {})
+      });
+      const chunks = [
+        summaryRecord("Guide\n\nguide / setup\n\nA description.\n\nmatrix, vectors"),
+        chunkRecord(alpha, { key: "body", url, ordinal: 1, text: "The actual page body." })
+      ];
+      const fake = createFakeIndex({ pages: [page], chunks });
+      if (path === "query") {
+        page.metadata[PAGE_CHUNK_COUNT_FIELD] = chunks.length;
+        fake.chunksNs.query.mockResolvedValue(chunks as never);
+      }
+
+      expect((await createStore(fake.index).getPage(url, alpha))?.markdown).toBe(
+        "The actual page body."
+      );
+      expect(fake.counts.chunkRange).toBe(path === "range" ? 1 : 0);
+    }
+  );
+
+  it.each(["", "Guide\n\n"])(
+    "uses a readable description when the only stored chunk is a summary (prefix %j)",
+    async (prefix) => {
+      const fake = createFakeIndex({
+        pages: [pageRecord(alpha, { url, chunkKeys: [summaryKey] })],
+        chunks: [summaryRecord(
+          `${prefix}Guide\n\nguide / setup\n\nA description.\n\nmatrix, vectors`
+        )]
+      });
+      expect((await createStore(fake.index).getPage(url, alpha))?.markdown).toBe("A description.");
+    }
+  );
+
+  it("keeps body text under the summary key when summary indexing was disabled", async () => {
+    const collision = chunkRecord(alpha, { key: summaryKey, url, ordinal: 1, text: "__summary__" });
+    collision.metadata.sectionTitle = "__summary__";
+    collision.metadata.headingPath = "__summary__";
+    const fake = createFakeIndex({
+      pages: [pageRecord(alpha, { url, chunkKeys: ["body", summaryKey] })],
+      chunks: [
+        chunkRecord(alpha, { key: "body", url, ordinal: 0, text: "Before the split." }),
+        collision
+      ]
+    });
+
+    expect((await createStore(fake.index).getPage(url, alpha))?.markdown).toBe(
+      "Before the split.\n\n__summary__"
+    );
+  });
+
+  it("keeps an ordinary chunk at ordinal zero", async () => {
+    const fake = createFakeIndex({
+      pages: [pageRecord(alpha, { url, chunkKeys: ["body"] })],
+      chunks: [chunkRecord(alpha, {
+        key: "body", url, ordinal: 0, text: "Guide\n\nA genuine first section."
+      })]
+    });
+    expect((await createStore(fake.index).getPage(url, alpha))?.markdown).toBe(
+      "A genuine first section."
+    );
+  });
+});
 
 describe("retrieving one page costs that page", () => {
   it("keeps the backend request count constant as unrelated content grows", async () => {

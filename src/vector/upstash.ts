@@ -8,6 +8,7 @@ import type {
   VectorHit
 } from "../types";
 import { SearchSocketError } from "../errors";
+import { chunkDisplayText, pageSummaryChunkKey, stripEmbeddingPrefix } from "../indexing/chunker";
 import {
   INDEX_SCHEMA_VERSION,
   chunkId,
@@ -297,6 +298,11 @@ export interface PageChunk {
   headingPath: string[];
 }
 
+type StoredPageChunk = PageChunk & {
+  logicalKey: string | null;
+  keywords?: string[];
+};
+
 /**
  * The ordered chunk-key manifest carried by a page record, or `null` when the
  * record carries none and the caller must fall back to scanning.
@@ -355,8 +361,10 @@ function incompletePageError(url: string, result: { missing: string[]; listed: n
 }
 
 /** Project a chunk record's metadata onto the shape page reconstruction needs. */
-function toPageChunk(metadata: ChunkVectorMetadata): PageChunk {
+function toPageChunk(metadata: ChunkVectorMetadata, logicalKey: string | null): StoredPageChunk {
   return {
+    logicalKey,
+    keywords: metadata.keywords,
     chunkText: metadata.chunkText ?? "",
     ordinal: metadata.ordinal ?? 0,
     sectionTitle: metadata.sectionTitle ?? "",
@@ -370,18 +378,36 @@ function toPageChunk(metadata: ChunkVectorMetadata): PageChunk {
  * Reassemble an approximation of a page's markdown from its indexed chunks.
  *
  * This is deliberately not the canonical source. Chunks are stored to be
- * embedded, not to round-trip: they may include a synthetic page-summary chunk,
- * overlap text repeated between adjacent chunks, a prepended title (stripped
- * below), and text truncated at the metadata size cap. Callers must treat the
+ * embedded, not to round-trip: they may include overlap text repeated between
+ * adjacent chunks, a prepended title (stripped below), and text truncated at the
+ * metadata size cap. Callers must treat the
  * result as a faithful-enough reading copy, never as the exact source, and
  * nothing should promise byte-exact markdown on top of it.
  */
-function reconstructMarkdownFromChunks(chunks: PageChunk[], pageTitle: string): string {
+function reconstructMarkdownFromChunks(chunks: StoredPageChunk[], pageTitle: string, url: string): string {
   if (chunks.length === 0) return "";
+
+  const summaryKey = pageSummaryChunkKey(url);
+  // A body section can use the summary key when the index did not reserve it.
+  const body = chunks.filter(
+    (chunk) => chunk.logicalKey !== summaryKey || chunk.sectionTitle !== "" || chunk.headingPath.length !== 0
+  );
+  if (body.length === 0) {
+    const summary = chunks[0]!;
+    const readable = (chunkText: string) => chunkDisplayText(
+      { chunkText, title: pageTitle, url, keywords: summary.keywords },
+      { prependTitle: false, isPageSummary: true }
+    );
+    // The store can contain either form. Only prefer stripping the embedding
+    // prefix when the remaining text also matches the summary scaffolding.
+    const withoutPrefix = stripEmbeddingPrefix(summary.chunkText, pageTitle);
+    const stripped = readable(withoutPrefix);
+    return (stripped !== withoutPrefix ? stripped : readable(summary.chunkText)).trim();
+  }
 
   const parts: string[] = [];
 
-  for (const chunk of chunks) {
+  for (const chunk of body) {
     let text = chunk.chunkText;
 
     // Strip the prepended title prefix added by buildEmbeddingText().
@@ -1495,7 +1521,7 @@ export class UpstashSearchStore implements SearchStore {
         readChunkKeyManifest(doc.metadata),
         readChunkCount(doc.metadata)
       );
-      const markdown = reconstructMarkdownFromChunks(chunks, doc.metadata.title);
+      const markdown = reconstructMarkdownFromChunks(chunks, doc.metadata.title, url);
 
       return {
         url: doc.metadata.url,
@@ -1545,7 +1571,7 @@ export class UpstashSearchStore implements SearchStore {
   ): Promise<PageChunk[]> {
     const result = await this.collectPageChunks(url, scope, opts?.chunkKeys ?? null, opts?.chunkCount ?? null);
     if (result.missing.length > 0) throw incompletePageError(url, result);
-    return result.chunks;
+    return result.chunks.map(({ logicalKey: _key, keywords: _keywords, ...chunk }) => chunk);
   }
 
   /**
@@ -1566,7 +1592,7 @@ export class UpstashSearchStore implements SearchStore {
     scope: Scope,
     manifest: string[] | null,
     chunkCount: number | null
-  ): Promise<PageChunk[]> {
+  ): Promise<StoredPageChunk[]> {
     const first = await this.collectPageChunks(url, scope, manifest, chunkCount);
     if (first.missing.length === 0) return first.chunks;
 
@@ -1613,7 +1639,7 @@ export class UpstashSearchStore implements SearchStore {
     scope: Scope,
     manifest: readonly string[] | null,
     chunkCount: number | null = null
-  ): Promise<{ chunks: PageChunk[]; missing: string[]; listed: number }> {
+  ): Promise<{ chunks: StoredPageChunk[]; missing: string[]; listed: number }> {
     if (manifest) return this.fetchChunksByKeys(url, scope, manifest);
 
     // A current-schema page whose manifest was omitted for size still says how
@@ -1624,7 +1650,7 @@ export class UpstashSearchStore implements SearchStore {
       if (queried) return { chunks: queried, missing: [], listed: 0 };
     }
 
-    const chunks: PageChunk[] = [];
+    const chunks: StoredPageChunk[] = [];
     let cursor = "0";
 
     try {
@@ -1667,7 +1693,7 @@ export class UpstashSearchStore implements SearchStore {
 
         for (const doc of result.vectors) {
           if (recordBelongsToScope(doc.metadata, scope) && doc.metadata?.url === url) {
-            chunks.push(toPageChunk(doc.metadata));
+            chunks.push(toPageChunk(doc.metadata, logicalKeyFromId(String(doc.id), scope, "chunk")));
           }
         }
 
@@ -1698,7 +1724,7 @@ export class UpstashSearchStore implements SearchStore {
    * page larger than the maximum topK is still reachable, and the number of
    * windows is bounded by the page's own size, never the scope's.
    */
-  private async queryChunksByUrl(url: string, scope: Scope, expected: number): Promise<PageChunk[] | null> {
+  private async queryChunksByUrl(url: string, scope: Scope, expected: number): Promise<StoredPageChunk[] | null> {
     if (expected === 0) return [];
 
     let urlLiteral: string;
@@ -1711,7 +1737,7 @@ export class UpstashSearchStore implements SearchStore {
     const windows = Math.ceil(expected / CHUNK_QUERY_ORDINAL_WINDOW);
     if (windows > LEGACY_PAGE_SCAN_MAX_REQUESTS) return null;
 
-    const found = new Map<string, PageChunk>();
+    const found = new Map<string, StoredPageChunk>();
 
     try {
       for (let window = 0; window < windows; window += 1) {
@@ -1735,7 +1761,7 @@ export class UpstashSearchStore implements SearchStore {
         for (const doc of results) {
           if (!doc.metadata || !recordBelongsToScope(doc.metadata, scope) || doc.metadata.url !== url) continue;
           const key = logicalKeyFromId(String(doc.id), scope, "chunk");
-          if (key !== null) found.set(key, toPageChunk(doc.metadata));
+          if (key !== null) found.set(key, toPageChunk(doc.metadata, key));
         }
       }
     } catch (error) {
@@ -1772,10 +1798,10 @@ export class UpstashSearchStore implements SearchStore {
     url: string,
     scope: Scope,
     keys: readonly string[]
-  ): Promise<{ chunks: PageChunk[]; missing: string[]; listed: number }> {
+  ): Promise<{ chunks: StoredPageChunk[]; missing: string[]; listed: number }> {
     if (keys.length === 0) return { chunks: [], missing: [], listed: 0 };
 
-    const found = new Map<string, PageChunk>();
+    const found = new Map<string, StoredPageChunk>();
     const BATCH_SIZE = this.batchSize;
 
     for (let i = 0; i < keys.length; i += BATCH_SIZE) {
@@ -1816,7 +1842,7 @@ export class UpstashSearchStore implements SearchStore {
         // spliced into this one just because a key list named it.
         if (doc.metadata.url !== url) continue;
         const key = logicalKeyFromId(String(doc.id), scope, "chunk");
-        if (key !== null) found.set(key, toPageChunk(doc.metadata));
+        if (key !== null) found.set(key, toPageChunk(doc.metadata, key));
       }
     }
 

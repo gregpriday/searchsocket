@@ -378,11 +378,10 @@ export function stripEmbeddingPrefix(chunkText: string, title: string, sectionTi
 /**
  * The logical key of a page's summary chunk.
  *
- * Fixed by the page URL alone, and never shared with a body chunk: chunkPage()
- * claims this identity before numbering body sections, so a section that
- * happens to hash the same gets a different collision ordinal. That makes the
- * key a reliable way to recognise a stored summary record, which carries no
- * type flag of its own.
+ * Fixed by the page URL. When summary indexing is enabled, chunkPage() claims
+ * this identity before numbering body sections, so a body section with the
+ * same identity gets a different collision ordinal. Readers of stored records
+ * must corroborate the key if summaries may have been disabled.
  */
 export function pageSummaryChunkKey(url: string): string {
   return chunkLogicalKey(pageSummaryIdentity(url));
