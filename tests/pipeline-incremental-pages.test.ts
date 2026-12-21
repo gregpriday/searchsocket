@@ -290,7 +290,7 @@ describe("IndexPipeline incremental pages", () => {
     expect(store.deletePagesByIds).toHaveBeenCalledWith(["/docs/beta"], expect.anything());
   });
 
-  it("does not write pages on dry run", async () => {
+  it("does not write pages or create state directories on dry run", async () => {
     const { cwd, config } = await createFixture({
       "docs/alpha": { title: "Alpha", body: "Alpha content here." }
     });
@@ -300,6 +300,7 @@ describe("IndexPipeline incremental pages", () => {
     const stats = await pipeline.run({ dryRun: true });
 
     expect(stats.pagesProcessed).toBe(1);
+    await expect(fs.stat(path.resolve(cwd, config.state.dir))).rejects.toMatchObject({ code: "ENOENT" });
     expect(store.upsertPages).not.toHaveBeenCalled();
     expect(store.deletePages).not.toHaveBeenCalled();
     expect(store.deletePagesByIds).not.toHaveBeenCalled();

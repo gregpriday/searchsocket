@@ -1,7 +1,7 @@
 import path from "node:path";
 import { loadConfig } from "../config/load";
 import { resolveScope } from "../core/scope";
-import { ensureStateDirs } from "../core/state";
+import { ensureStateDirs, resolveStateDir } from "../core/state";
 import { SearchSocketError } from "../errors";
 import { createUpstashStore } from "../vector";
 import type { ChunkHashEntry, ChunkInventoryEntry } from "../vector/upstash";
@@ -593,7 +593,11 @@ export class IndexPipeline {
     };
 
     const scope = resolveScope(this.config, options.scopeOverride, this.cwd);
-    ensureStateDirs(this.cwd, this.config.state.dir, scope);
+    if (options.dryRun) {
+      resolveStateDir(this.cwd, this.config.state.dir);
+    } else {
+      ensureStateDirs(this.cwd, this.config.state.dir, scope);
+    }
 
     const sourceMode = options.sourceOverride ?? this.config.source.mode;
     this.logger.info(`Indexing scope "${scope.scopeName}" (source: ${sourceMode}, backend: upstash-vector)`);
