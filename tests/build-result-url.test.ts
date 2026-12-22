@@ -139,14 +139,31 @@ describe("buildResultUrl", () => {
     expect(url).not.toContain("_sskt=Old+Target");
   });
 
-  it("uses snippet text for _sskt when snippet aligns with section title", () => {
+  it("preserves a matching snippet when the title is not a prefix", () => {
     const result = makeResult({
       sectionTitle: "Installation",
-      snippet: "Installation guide and setup steps for macOS and Linux users."
+      snippet: "Follow the installation guide for macOS and Linux."
     });
     const url = buildResultUrl(result);
     expect(url).toContain("_ssk=Installation");
-    expect(url).toContain("_sskt=Installation+guide+and+setup+steps+for+macOS+and+Linux+users.");
-    expect(url).toContain(":~:text=Installation%20guide%20and%20setup%20steps%20for%20macOS%20and%20Linux%20users.");
+    expect(url).toContain("_sskt=Follow+the+installation+guide+for+macOS+and+Linux.");
+    expect(url).toContain(":~:text=Follow%20the%20installation%20guide%20for%20macOS%20and%20Linux.");
+  });
+
+  it("targets the paragraph after a heading prefixed to the snippet", () => {
+    const href = buildResultUrl(makeResult({
+      sectionTitle: "Local setup",
+      snippet: "Local setup Create a new project with the starter template."
+    }));
+    const url = new URL(href, "https://example.test");
+
+    expect(url.searchParams.get("_ssk")).toBe("Local setup");
+    expect(url.searchParams.get("_sskt")).toBe("Create a new project with the starter template.");
+    expect(decodeURIComponent(url.hash)).toBe("#:~:text=Create a new project with the starter template.");
+  });
+
+  it("keeps the heading target if the snippet has no paragraph", () => {
+    const href = buildResultUrl(makeResult({ sectionTitle: "Local setup", snippet: "Local setup" }));
+    expect(new URL(href, "https://example.test").searchParams.get("_sskt")).toBe("Local setup");
   });
 });

@@ -268,7 +268,7 @@ function unwrapMarker(marker: HTMLElement): void {
   if (parent instanceof Element) parent.normalize();
 }
 
-function highlightWithDOM(range: Range): Element {
+function highlightWithDOM(range: Range): Element | null {
   ensureHighlightStyle();
   try {
     const marker = document.createElement("span");
@@ -278,15 +278,17 @@ function highlightWithDOM(range: Range): Element {
     setTimeout(() => unwrapMarker(marker), HIGHLIGHT_DURATION);
     return marker;
   } catch {
-    // surroundContents fails on cross-element ranges — highlight the ancestor
-    const ancestor = range.commonAncestorContainer;
-    const el = ancestor instanceof Element ? ancestor : ancestor.parentElement;
-    if (el) {
-      el.classList.add(HIGHLIGHT_CLASS);
-      setTimeout(() => el.classList.remove(HIGHLIGHT_CLASS), HIGHLIGHT_DURATION);
-      return el;
-    }
-    return document.body;
+    // A range across blocks can have the whole page as its common ancestor.
+    // Anchor the fallback to the first matched block instead.
+    const start = range.startContainer;
+    const element = start instanceof Element ? start : start.parentElement;
+    const block = element?.closest(
+      "article,main,section,h1,h2,h3,h4,h5,h6,p,li,dt,dd,blockquote,pre,td,th,figcaption,div"
+    );
+    if (!block) return null;
+    block.classList.add(HIGHLIGHT_CLASS);
+    setTimeout(() => block.classList.remove(HIGHLIGHT_CLASS), HIGHLIGHT_DURATION);
+    return block;
   }
 }
 
@@ -366,6 +368,7 @@ export function searchsocketScrollToText(navigation: AfterNavigateParam): void {
     scrollToRange(range);
   } else {
     const marker = highlightWithDOM(range);
+    if (!marker) return;
     const target =
       typeof (marker as any).scrollIntoView === "function" ? marker : marker.parentElement;
     if (target) scrollIntoViewIfPossible(target);

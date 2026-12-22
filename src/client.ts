@@ -34,6 +34,16 @@ function selectTextTarget(result: SearchResult): string {
   const sectionTitle = normalizeTargetText(result.sectionTitle ?? "");
   const snippetCandidate = normalizeTargetText(result.chunks?.[0]?.snippet ?? result.snippet);
 
+  // An indexed section can start with its flattened heading. Target the
+  // following text rather than a phrase that crosses the heading and paragraph.
+  if (
+    sectionTitle &&
+    snippetCandidate[sectionTitle.length] === " " &&
+    snippetCandidate.slice(0, sectionTitle.length).toLowerCase() === sectionTitle.toLowerCase()
+  ) {
+    return shortenForTarget(snippetCandidate.slice(sectionTitle.length + 1));
+  }
+
   // Prefer snippet text when it appears to be tied to the selected section.
   if (snippetCandidate) {
     if (!sectionTitle || snippetCandidate.toLowerCase().includes(sectionTitle.toLowerCase())) {
